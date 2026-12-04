@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine)
 if ($ProcessId -eq 0) {
-    $roots = @($rows | Where-Object { $_.Name -eq 'ClipBox.exe' -and $_.CommandLine -notmatch '(?:^|\s)--ui(?:\s|$)' })
+    $roots = @($rows | Where-Object { $_.Name -eq 'ClipBox.exe' })
     if ($roots.Count -ne 1) { throw '请使用 -ProcessId 指定一个正在运行的 ClipBox 后台进程。' }
     $ProcessId = [int]$roots[0].ProcessId
 }

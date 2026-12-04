@@ -2,10 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -17,16 +13,13 @@ import (
 	"clipbox/internal/storage"
 	"clipbox/internal/tray"
 	"clipbox/internal/windowutil"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 type App struct {
 	ctx               context.Context
-	resident          *resident
+	native            *nativeUI
 	dataDir           string
 	logPath           string
-	imageSession      string
 	store             *storage.Store
 	watcher           *clipboard.Watcher
 	hotkeyManager     *hotkey.Manager
@@ -39,6 +32,7 @@ type App struct {
 	lastSkipNotice    time.Time // 最近一次"未记录"提示的时间（限频，避免连续复制文件刷屏）
 	mu                sync.Mutex
 	clipboardActionMu sync.Mutex
+	clipboardEffects  *clipboardEffects
 	historyMu         sync.Mutex
 	backupMu          sync.Mutex
 	historyChanged    func(ClipHistoryChange)
@@ -55,13 +49,13 @@ type App struct {
 	windowInfo        func(hwnd uintptr) windowutil.ForegroundInfo
 	stopCh            chan struct{} // closed on shutdown to stop background loops (auto-backup ticker)
 	stopOnce          sync.Once
+	backgroundWG      sync.WaitGroup
 }
 
 func NewApp(dataDir string, startHidden bool) *App {
 	return &App{
 		dataDir:        dataDir,
 		logPath:        storageLogPath(dataDir),
-		imageSession:   rand.Text(),
 		startHidden:    startHidden,
 		foregroundInfo: windowutil.CurrentForegroundInfo,
 		windowInfo:     windowutil.WindowInfo,
@@ -86,44 +80,21 @@ func (a *App) startup(ctx context.Context) {
 	a.store = store
 
 	a.watcher = clipboard.NewWatcher(func(entry clipboard.ClipEntry) {
-		prepared, ok := a.prepareClipEntry(entry)
-		if !ok {
-			a.store.DiscardEntryFiles(entry)
-			return
-		}
-		rawImage := prepared.RawImage
-		prepared.RawImage = nil
-		if prepared.Type == "image" && len(rawImage) > 0 {
-			sum := sha256.Sum256(rawImage)
-			hash := hex.EncodeToString(sum[:])
-			prepared.ContentHash = hash
-			if exists, err := a.store.HasReadableImageHash(hash); err == nil && exists {
-				if _, err := a.persistCapturedClip(prepared); err == nil {
-					return
-				} else if !errors.Is(err, storage.ErrMissingImagePayload) {
-					a.logErrorf("failed to save/update clip type=%s previewLen=%d: %v", prepared.Type, len([]rune(prepared.Preview)), err)
-					return
-				}
-			}
-			stored, reason := clipboard.StoreImageSnapshot(rawImage)
-			if stored == nil {
-				if reason != "" {
-					a.logErrorf("failed to store clipboard image: %s", string(reason))
-				}
-				return
-			}
-			prepared.Content = stored.Content
-			prepared.Thumbnail = stored.Thumbnail
-		}
-
-		if _, err := a.persistCapturedClip(prepared); err != nil {
-			a.logErrorf("failed to save/update clip type=%s previewLen=%d: %v", prepared.Type, len([]rune(prepared.Preview)), err)
-			return
+		if err := a.captureClip(entry); err != nil {
+			a.logErrorf("failed to capture clip type=%s: %v", entry.Type, err)
 		}
 	})
 	a.watcher.SetCaptureFilter(func(clipType string) bool {
 		settings := a.loadAppSettings()
 		return !settings.CapturePaused && (clipType != "image" || settings.RecordImages)
+	})
+	a.watcher.SetDiagnosticCallback(func(d clipboard.CaptureDiagnostic) {
+		outcome := "failed"
+		if d.Recovered {
+			outcome = "recovered"
+		}
+		a.logInfof("clipboard read %s reason=%q stage=%q sequence=%d attempts=%d elapsed_ms=%d owner_pid=%d holder_pid=%d error_code=%d",
+			outcome, d.Reason, d.Stage, d.Sequence, d.Attempts, d.ElapsedMS, d.OwnerPID, d.HolderPID, d.ErrorCode)
 	})
 	a.watcher.SetSkipCallback(func(reason clipboard.SkipReason) {
 		switch reason {
@@ -140,12 +111,12 @@ func (a *App) startup(ctx context.Context) {
 				"message": "图片过大，已跳过记录（超过 50MB）",
 			})
 		case clipboard.SkipReasonBusyClipboard:
-			// 剪贴板被其它程序占着：用户会看到"复制了但列表没变"。30 秒内最多提示一次。
+			// 仅在有限重试仍失败后提示，30 秒内最多一次。
 			a.logErrorf("skipped clipboard update: clipboard busy")
 			if a.allowSkipNotice(30 * time.Second) {
 				a.emit("clip:skipped", map[string]string{
 					"reason":  string(reason),
-					"message": "剪贴板正被其它程序占用，这一次没能记录",
+					"message": "剪贴板持续被其它程序占用，重试后仍未能记录，请重新复制",
 				})
 			}
 		case clipboard.SkipReasonUnsupportedType:
@@ -163,7 +134,7 @@ func (a *App) startup(ctx context.Context) {
 			if a.allowSkipNotice(30 * time.Second) {
 				a.emit("clip:skipped", map[string]string{
 					"reason":  string(reason),
-					"message": "读取剪贴板失败，这一次没能记录",
+					"message": "读取剪贴板失败，请重新复制",
 				})
 			}
 		}
@@ -171,8 +142,7 @@ func (a *App) startup(ctx context.Context) {
 	if err := a.watcher.Start(); err != nil {
 
 		a.logErrorf("failed to start clipboard watcher: %v", err)
-		a.startupNotice(runtime.MessageDialogOptions{
-			Type:    runtime.ErrorDialog,
+		a.startupNotice(messageOptions{
 			Title:   "剪贴板监听启动失败",
 			Message: err.Error(),
 		})
@@ -203,8 +173,7 @@ func (a *App) startup(ctx context.Context) {
 		notice := fmt.Sprintf("原热键 %s 不可用：%s。\n已改回 %s，可在设置里换成其他组合。", previous, reason, hotkeyDisplayName(int(mod), int(vk)))
 		go func() {
 			defer a.recoverGoroutine("hotkeyResetNotice")
-			a.startupNotice(runtime.MessageDialogOptions{
-				Type:    runtime.InfoDialog,
+			a.startupNotice(messageOptions{
 				Title:   "唤起热键已改回默认",
 				Message: notice,
 			})
@@ -214,8 +183,7 @@ func (a *App) startup(ctx context.Context) {
 	a.hotkeyManager = hotkey.NewManager()
 	if err := a.hotkeyManager.Start(mod, vk); err != nil {
 		a.logErrorf("failed to register hotkey modifiers=%d key=%d: %v", mod, vk, err)
-		a.startupNotice(runtime.MessageDialogOptions{
-			Type:    runtime.ErrorDialog,
+		a.startupNotice(messageOptions{
 			Title:   "热键注册失败",
 			Message: err.Error(),
 		})
@@ -248,7 +216,9 @@ func (a *App) startup(ctx context.Context) {
 	a.windowVisible = !a.startHidden
 	a.mu.Unlock()
 	a.startTray()
+	a.backgroundWG.Add(1)
 	go func() {
+		defer a.backgroundWG.Done()
 		defer a.recoverGoroutine("autoBackup")
 		a.runAutoBackupScheduler()
 	}()
@@ -271,6 +241,7 @@ func (a *App) shutdown(ctx context.Context) {
 	if a.watcher != nil {
 		a.watcher.Stop()
 	}
+	a.backgroundWG.Wait()
 	if a.store != nil {
 		a.store.Close()
 	}
@@ -280,82 +251,16 @@ func (a *App) toggleWindow() {
 	a.toggleWindowMode(true)
 }
 
-func (a *App) showWindowFromTray() {
-	a.showWindowInternal(false)
-}
-
 func (a *App) showWindowInternal(captureTarget bool) {
-	if a.resident != nil {
-		target := uintptr(0)
-		if captureTarget {
-			target = windowutil.ForegroundWindow()
-		}
-		a.mu.Lock()
-		if target != 0 {
-			a.lastTarget = target
-		}
-		a.windowVisible = true
-		a.mu.Unlock()
-		if !a.resident.show(false) {
-			a.mu.Lock()
-			a.windowVisible = false
-			a.mu.Unlock()
-		}
-		a.updateTrayState()
-		return
+	if a.native != nil {
+		a.native.show(captureTarget, false)
 	}
-	if a.ctx == nil {
-		return
-	}
-	target := uintptr(0)
-	if captureTarget {
-		target = windowutil.ForegroundWindow()
-	}
-	a.mu.Lock()
-	if target != 0 {
-		a.lastTarget = target
-	}
-	a.windowVisible = true
-	a.mu.Unlock()
-
-	// 跟随鼠标出现，但整块窗口必须留在鼠标所在显示器的工作区内：
-	// 右下放不下就往左上收边，不越出屏幕（2026-10-29 使用者反馈）。
-	cx, cy := getCursorPos()
-	hwnd := windowutil.FindOwnWindow(mainWindowClass, appName)
-	if w, h, ok := windowutil.WindowSize(hwnd); ok {
-		if wa, ok := windowutil.MonitorWorkArea(cx, cy); ok {
-			x, y := windowutil.PlaceNearCursor(cx, cy, w, h, wa, 10)
-			windowutil.MoveWindow(hwnd, x, y)
-		}
-	} else {
-		a.logErrorf("show: main window not found, keeping last position")
-	}
-	runtime.WindowShow(a.ctx)
-	runtime.WindowUnminimise(a.ctx)
-	runtime.WindowSetAlwaysOnTop(a.ctx, true)
-	a.emit("window:shown")
-	a.updateTrayState()
 }
 
 func (a *App) hideWindow() {
-	if a.resident != nil {
-		a.mu.Lock()
-		a.windowVisible = false
-		a.mu.Unlock()
-		a.resident.hide()
-		a.updateTrayState()
-		return
+	if a.native != nil {
+		a.native.hide()
 	}
-	if a.ctx == nil {
-		return
-	}
-	a.mu.Lock()
-	a.windowVisible = false
-	a.mu.Unlock()
-	runtime.WindowSetAlwaysOnTop(a.ctx, false)
-	runtime.WindowHide(a.ctx)
-	a.emit("window:hidden")
-	a.updateTrayState()
 }
 
 func (a *App) toggleWindowFromTray() {
@@ -413,23 +318,9 @@ func (a *App) handleTrayActions(controller *tray.Controller) {
 }
 
 func (a *App) openSettingsFromTray() {
-	if a.resident != nil {
-		a.mu.Lock()
-		a.windowVisible = true
-		a.mu.Unlock()
-		if !a.resident.show(true) {
-			a.mu.Lock()
-			a.windowVisible = false
-			a.mu.Unlock()
-		}
-		a.updateTrayState()
-		return
+	if a.native != nil {
+		a.native.show(false, true)
 	}
-	if a.ctx == nil {
-		return
-	}
-	a.showWindowFromTray()
-	a.emit("settings:open")
 }
 
 func (a *App) toggleCapturePausedFromTray() error {

@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 type HotkeyConfig struct {
@@ -40,14 +38,6 @@ type TargetWindowInfo struct {
 	Title       string `json:"title"`
 }
 
-type ClipPage struct {
-	Items   []clipboard.ClipEntry `json:"items"`
-	Total   int                   `json:"total"`
-	Limit   int                   `json:"limit"`
-	Offset  int                   `json:"offset"`
-	HasMore bool                  `json:"hasMore"`
-}
-
 type ClipExportResult struct {
 	Path      string `json:"path"`
 	Type      string `json:"type"`
@@ -67,54 +57,6 @@ type ClipImageMeta struct {
 	Bytes  int64 `json:"bytes"`
 }
 
-func (a *App) GetClips(limit, offset int) ([]clipboard.ClipEntry, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	return a.store.GetAll(limit, offset)
-}
-
-func (a *App) GetClipPage(limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, err := a.store.GetAll(limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	total, err := a.store.CountAll()
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
-}
-
-func (a *App) GetClipPageByType(clipType string, limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, err := a.store.GetByType(clipType, limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	total, err := a.store.CountByType(clipType)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
-}
-
-func (a *App) GetClipPageByTypeAndTag(clipType, tag string, limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, err := a.store.GetByTypeAndTag(clipType, tag, limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	total, err := a.store.CountByTypeAndTag(clipType, tag)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
-}
-
 func (a *App) GetClipTags(query, clipType string) ([]ClipTag, error) {
 	tags, err := a.store.ListTags(query, clipType)
 	if err != nil {
@@ -125,42 +67,6 @@ func (a *App) GetClipTags(query, clipType string) ([]ClipTag, error) {
 		result = append(result, ClipTag{Name: tag.Name, Count: tag.Count})
 	}
 	return result, nil
-}
-
-func (a *App) SearchClips(query string) ([]clipboard.ClipEntry, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	return a.store.Search(query, 50, 0)
-}
-
-func (a *App) SearchClipPage(query string, limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, total, err := a.store.SearchPage(query, limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
-}
-
-func (a *App) SearchClipPageByType(query, clipType string, limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, total, err := a.store.SearchPageByType(query, clipType, limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
-}
-
-func (a *App) SearchClipPageByTypeAndTag(query, clipType, tag string, limit, offset int) (ClipPage, error) {
-	a.historyMu.Lock()
-	defer a.historyMu.Unlock()
-	items, total, err := a.store.SearchPageByTypeAndTag(query, clipType, tag, limit, offset)
-	if err != nil {
-		return ClipPage{}, err
-	}
-	return clipPage(items, total, limit, offset), nil
 }
 
 func (a *App) GetClipDetails(id int64) (clipboard.ClipEntry, error) {
@@ -194,44 +100,6 @@ func sanitizeClipDetails(entry clipboard.ClipEntry) clipboard.ClipEntry {
 		entry.Content = ""
 	}
 	return entry
-}
-
-func clipPage(items []clipboard.ClipEntry, total, limit, offset int) ClipPage {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	return ClipPage{
-		Items:   items,
-		Total:   total,
-		Limit:   limit,
-		Offset:  offset,
-		HasMore: offset+len(items) < total,
-	}
-}
-
-func (a *App) GetImageDataURL(id int64) (string, error) {
-	entry, err := a.store.GetByID(id)
-	if err != nil || entry == nil {
-		return "", err
-	}
-	if entry.Type != "image" {
-		return "", nil
-	}
-
-	if entry.Content == "" {
-		return "", nil
-	}
-
-	// Try as a file path first (new format). If the file exists, use it.
-	if _, err := os.Stat(entry.Content); err == nil {
-		return clipboard.GetImageDataURL(entry.Content)
-	}
-
-	// Fallback: old entries stored as base64-encoded BMP data in the DB.
-	return "data:image/bmp;base64," + entry.Content, nil
 }
 
 // GetSystemAccentColor returns the DWM accent colour as "#RRGGBB", or "" when
@@ -309,7 +177,7 @@ func (a *App) ExportClip(id int64) (ClipExportResult, error) {
 	}
 
 	defaultName, extension, filters := exportDialogDefaults(*entry)
-	path, err := a.saveFileDialog(runtime.SaveDialogOptions{
+	path, err := a.saveFileDialog(fileDialogOptions{
 		Title:           "导出剪贴板记录",
 		DefaultFilename: defaultName,
 		Filters:         filters,
@@ -331,7 +199,7 @@ func (a *App) ExportClip(id int64) (ClipExportResult, error) {
 	return ClipExportResult{Path: path, Type: entry.Type, Bytes: bytes}, nil
 }
 
-func exportDialogDefaults(entry clipboard.ClipEntry) (string, string, []runtime.FileFilter) {
+func exportDialogDefaults(entry clipboard.ClipEntry) (string, string, []fileFilter) {
 	stamp := time.UnixMilli(entry.Timestamp).Format("20060102-150405")
 	if entry.Timestamp <= 0 {
 		stamp = time.Now().Format("20060102-150405")
@@ -339,19 +207,19 @@ func exportDialogDefaults(entry clipboard.ClipEntry) (string, string, []runtime.
 	switch entry.Type {
 	case "text":
 		name := "clipbox-text-" + stamp + "-" + safeFilenamePart(entry.Preview, 32) + ".txt"
-		return name, ".txt", []runtime.FileFilter{
+		return name, ".txt", []fileFilter{
 			{DisplayName: "Text File (*.txt)", Pattern: "*.txt"},
 			{DisplayName: "All Files (*.*)", Pattern: "*.*"},
 		}
 	case "image":
 		name := "clipbox-image-" + stamp + ".bmp"
-		return name, ".bmp", []runtime.FileFilter{
+		return name, ".bmp", []fileFilter{
 			{DisplayName: "Bitmap Image (*.bmp)", Pattern: "*.bmp"},
 			{DisplayName: "All Files (*.*)", Pattern: "*.*"},
 		}
 	default:
 		name := "clipbox-clip-" + stamp + ".txt"
-		return name, ".txt", []runtime.FileFilter{
+		return name, ".txt", []fileFilter{
 			{DisplayName: "Text File (*.txt)", Pattern: "*.txt"},
 			{DisplayName: "All Files (*.*)", Pattern: "*.*"},
 		}
@@ -456,25 +324,33 @@ func (a *App) copyEntryToClipboard(id int64) (*clipboard.ClipEntry, error) {
 		return nil, fmt.Errorf("clip %d not found", id)
 	}
 
-	clipboard.MarkSelfWrite()
+	effects := a.clipEffects()
+	effects.markSelfWrite()
 
 	if entry.Type == "text" {
-		if err := clipboard.WriteTextToClipboard(entry.Content); err != nil {
-			clipboard.ClearSelfWrite()
+		if err := effects.writeText(entry.Content); err != nil {
+			effects.clearSelfWrite()
 			return nil, err
 		}
 	} else if entry.Type == "image" {
+		if effects.writeImageFile != nil && filepath.IsAbs(entry.Content) {
+			if err := effects.writeImageFile(entry.Content); err != nil {
+				effects.clearSelfWrite()
+				return nil, err
+			}
+			return entry, nil
+		}
 		dibData, err := loadImageDib(entry.Content)
 		if err != nil {
-			clipboard.ClearSelfWrite()
+			effects.clearSelfWrite()
 			return nil, err
 		}
-		if err := clipboard.WriteDibToClipboard(dibData); err != nil {
-			clipboard.ClearSelfWrite()
+		if err := effects.writeImage(dibData); err != nil {
+			effects.clearSelfWrite()
 			return nil, err
 		}
 	} else {
-		clipboard.ClearSelfWrite()
+		effects.clearSelfWrite()
 		return nil, fmt.Errorf("unsupported clip type: %s", entry.Type)
 	}
 	return entry, nil
@@ -492,10 +368,10 @@ func (a *App) CopyToClipboard(id int64) error {
 	pinned := a.windowPinned
 	a.mu.Unlock()
 	if !pinned {
-		a.hideWindow()
+		a.clipEffects().hide()
 	}
 	if autoPaste {
-		if err := a.pasteToLastTarget(); err != nil {
+		if err := a.clipEffects().paste(); err != nil {
 			return fmt.Errorf("已复制，但自动粘贴失败: %w", err)
 		}
 	}
@@ -520,14 +396,9 @@ func (a *App) CopyAndPaste(id int64) error {
 	pinned := a.windowPinned
 	a.mu.Unlock()
 	if !pinned {
-		a.hideWindow()
+		a.clipEffects().hide()
 	}
-	return a.pasteToLastTarget()
-}
-
-// ReadClipboardText 返回剪贴板里的文本，供搜索框右键"粘贴"使用（不写历史）。
-func (a *App) ReadClipboardText() (string, error) {
-	return clipboard.ReadText()
+	return a.clipEffects().paste()
 }
 
 // loadImageDib reads DIB data for an image entry.
@@ -689,10 +560,10 @@ func (a *App) ExportBackup() (storage.BackupStats, error) {
 		return storage.BackupStats{}, fmt.Errorf("app is not ready")
 	}
 	defaultName := "clipbox-backup-" + time.Now().Format("20060102-150405") + ".clipbox-backup"
-	path, err := a.saveFileDialog(runtime.SaveDialogOptions{
+	path, err := a.saveFileDialog(fileDialogOptions{
 		Title:           "导出 ClipBox 备份",
 		DefaultFilename: defaultName,
-		Filters: []runtime.FileFilter{
+		Filters: []fileFilter{
 			{DisplayName: "ClipBox Backup (*.clipbox-backup)", Pattern: "*.clipbox-backup"},
 			{DisplayName: "Zip Archive (*.zip)", Pattern: "*.zip"},
 		},
@@ -718,9 +589,9 @@ func (a *App) ImportBackup() (storage.BackupStats, error) {
 	if a.ctx == nil {
 		return storage.BackupStats{}, fmt.Errorf("app is not ready")
 	}
-	path, err := a.openFileDialog(runtime.OpenDialogOptions{
+	path, err := a.openFileDialog(fileDialogOptions{
 		Title: "导入 ClipBox 备份",
-		Filters: []runtime.FileFilter{
+		Filters: []fileFilter{
 			{DisplayName: "ClipBox Backup (*.clipbox-backup)", Pattern: "*.clipbox-backup"},
 			{DisplayName: "Zip Archive (*.zip)", Pattern: "*.zip"},
 		},
@@ -786,13 +657,11 @@ func (a *App) applyImportedRuntimeSettings() error {
 }
 
 func (a *App) QuitApp() {
-	if a.resident != nil {
-		a.stopOnce.Do(func() { close(a.stopCh) })
+	if a.native != nil {
+		a.native.quit()
 		return
 	}
-	if a.ctx != nil {
-		runtime.Quit(a.ctx)
-	}
+	a.stopOnce.Do(func() { close(a.stopCh) })
 }
 
 // RepairStartAtLogin rewrites the Run entry for the current executable and

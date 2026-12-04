@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"clipbox/internal/storage"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const autoBackupSettingLastAt = "auto_backup_last_at"
@@ -25,7 +23,7 @@ func (a *App) SelectAutoBackupDir() (string, error) {
 	if a.ctx == nil {
 		return "", fmt.Errorf("app is not ready")
 	}
-	path, err := a.openDirectoryDialog(runtime.OpenDialogOptions{
+	path, err := a.openDirectoryDialog(fileDialogOptions{
 		Title: "\u9009\u62e9\u81ea\u52a8\u5907\u4efd\u76ee\u5f55",
 	})
 	if err != nil {

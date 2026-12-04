@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"clipbox/internal/clipboard"
+	"clipbox/internal/windowutil"
 )
 
 func TestCaptureEventPreservesPersistedMetadata(t *testing.T) {
@@ -23,6 +24,29 @@ func TestCaptureEventPreservesPersistedMetadata(t *testing.T) {
 	}
 	if change.Entry == nil || change.Entry.ID != id || !change.Entry.Pinned || change.Entry.Note != entry.Note || change.Entry.Tags != entry.Tags || change.Total != 1 {
 		t.Fatalf("capture event did not reflect the persisted record: %+v entry=%+v", change, change.Entry)
+	}
+}
+
+func TestCaptureUsesOriginalWindowForPrivacyEvenAfterFocusChanges(t *testing.T) {
+	a := newFlowApp(t)
+	settings := defaultAppSettings()
+	settings.ExcludedApps = []string{"secret.exe"}
+	if err := a.saveAppSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	a.foregroundInfo = func() windowutil.ForegroundInfo { return windowutil.ForegroundInfo{ProcessName: "notepad.exe"} }
+	a.windowInfo = func(hwnd uintptr) windowutil.ForegroundInfo {
+		if hwnd != 42 {
+			t.Fatalf("unexpected captured hwnd %d", hwnd)
+		}
+		return windowutil.ForegroundInfo{ProcessName: "secret.exe"}
+	}
+	if err := a.captureClip(clipboard.ClipEntry{Type: "text", Content: "must not save", Preview: "private", CaptureWindow: 42}); err != nil {
+		t.Fatal(err)
+	}
+	count, _ := a.store.CountAll()
+	if count != 0 {
+		t.Fatal("deferred worker used the new foreground window and bypassed exclusion")
 	}
 }
 

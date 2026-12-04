@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -178,6 +179,12 @@ func (a *App) RecognizeClipText(id int64, language, taskID string) (ocr.Result, 
 	}
 	if entry == nil || entry.Type != "image" {
 		return ocr.Result{}, fmt.Errorf("请选择一条图片记录")
+	}
+	if info, err := os.Stat(entry.Content); err == nil && !info.IsDir() {
+		if info.Size() > 50*1024*1024 {
+			return ocr.Result{}, fmt.Errorf("图片过大，请缩小截图范围")
+		}
+		return ocr.RecognizeFile(ctx, entry.Content, language)
 	}
 	dib, err := loadImageDib(entry.Content)
 	if err != nil {

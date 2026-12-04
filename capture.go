@@ -7,6 +7,18 @@ import (
 	"clipbox/internal/storage"
 )
 
+// captureClip is shared by the OS watcher and non-interactive integration
+// tests. It applies the same privacy rules and persists before publishing.
+func (a *App) captureClip(entry clipboard.ClipEntry) error {
+	prepared, ok := a.prepareClipEntry(entry)
+	if !ok {
+		a.store.DiscardEntryFiles(entry)
+		return nil
+	}
+	_, err := a.persistCapturedClip(prepared)
+	return err
+}
+
 func (a *App) persistCapturedClip(entry clipboard.ClipEntry) (ClipHistoryChange, error) {
 	a.historyMu.Lock()
 	defer a.historyMu.Unlock()

@@ -17,44 +17,17 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.27.4'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
-      - name: Test frontend
-        working-directory: frontend
-        run: npm test
-      - name: Lint frontend
-        working-directory: frontend
-        run: npm run lint
-      - name: Check frontend formatting
-        working-directory: frontend
-        run: npm run format:check
-      - name: Check TypeScript
-        working-directory: frontend
-        run: npm exec -- tsc --noEmit --noUnusedLocals --noUnusedParameters
-      - name: Build frontend assets for Go embedding
-        working-directory: frontend
-        run: npm run build
-      - name: Test Go
-        run: go test -count=1 ./...
-      - name: Check Go
-        run: go vet ./...
-      - name: Audit frontend dependencies
-        working-directory: frontend
-        run: npm audit --audit-level=high
+      - name: Check public repository content
+        shell: pwsh
+        run: ./scripts/check-public-content.ps1
+      - name: Headless regression and static checks
+        shell: pwsh
+        run: ./scripts/check-headless.ps1
       - name: Check Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
-      - name: Build Windows application
-        run: wails build -s -trimpath
-      - name: Test resident and UI lifecycle
+      - name: Build native Windows application
         shell: pwsh
-        run: |
-          $env:CLIPBOX_APP_EXE = (Resolve-Path 'build/bin/clipbox.exe').Path
-          go test -count=1 -run TestProductionResidentLifecycle -v .
+        run: ./scripts/build-native.ps1
+      - name: Verify native lifecycle
+        shell: pwsh
+        run: ./scripts/check-native-performance.ps1 -Cycles 10 -IdleSeconds 0 -NoCompositionWait

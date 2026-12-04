@@ -8,15 +8,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"reflect"
 	"strings"
-	"time"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
-const maxIPCBytes = 24 * 1024 * 1024
+const maxIPCBytes = 64 * 1024
 
 type ipcRequest struct {
 	Token  string            `json:"token"`
@@ -27,11 +25,6 @@ type ipcRequest struct {
 type ipcResponse struct {
 	Value json.RawMessage `json:"value,omitempty"`
 	Error string          `json:"error,omitempty"`
-}
-
-type uiEvent struct {
-	Name string          `json:"name"`
-	Data json.RawMessage `json:"data,omitempty"`
 }
 
 type ipcClient struct {
@@ -79,82 +72,6 @@ func (c *ipcClient) request(ctx context.Context, method string, args ...any) (js
 		return nil, fmt.Errorf("%s", result.Error)
 	}
 	return result.Value, nil
-}
-
-func callUIBackend[T any](b *UIBridge, name string, args ...any) (T, error) {
-	var value T
-	if b.direct != nil {
-		if name == "QuitApp" {
-			b.quitting.Store(true)
-		}
-		request := ipcRequest{Method: name}
-		for _, arg := range args {
-			data, err := json.Marshal(arg)
-			if err != nil {
-				return value, err
-			}
-			request.Args = append(request.Args, data)
-		}
-		result := dispatchBackend(b.direct, request)
-		if result.Error != "" {
-			return value, fmt.Errorf("%s", result.Error)
-		}
-		if len(result.Value) > 0 {
-			err := json.Unmarshal(result.Value, &value)
-			return value, err
-		}
-		return value, nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	data, err := b.client.request(ctx, name, args...)
-	if err == nil && len(data) > 0 {
-		err = json.Unmarshal(data, &value)
-	}
-	return value, err
-}
-
-// The API facade is the allowlist: internal lifecycle, raw database and file
-// helpers cannot be invoked via IPC. Typed JSON arguments are decoded before
-// invoking the existing service, and all failures become ordinary errors.
-func dispatchBackend(a *App, request ipcRequest) (response ipcResponse) {
-	defer func() {
-		if recover() != nil {
-			response = ipcResponse{Error: "后台操作失败，请重试"}
-		}
-	}()
-	if !backendMethods[request.Method] {
-		return ipcResponse{Error: "未知的后台操作"}
-	}
-	method := reflect.ValueOf(a).MethodByName(request.Method)
-	if !method.IsValid() || method.Type().NumIn() != len(request.Args) {
-		return ipcResponse{Error: "操作参数不匹配"}
-	}
-	args := make([]reflect.Value, len(request.Args))
-	for index, raw := range request.Args {
-		value := reflect.New(method.Type().In(index))
-		if err := json.Unmarshal(raw, value.Interface()); err != nil {
-			return ipcResponse{Error: "操作参数类型无效"}
-		}
-		args[index] = value.Elem()
-	}
-	values := method.Call(args)
-	errorType := reflect.TypeOf((*error)(nil)).Elem()
-	if len(values) > 0 && values[len(values)-1].Type().Implements(errorType) {
-		last := values[len(values)-1]
-		if !last.IsNil() {
-			return ipcResponse{Error: last.Interface().(error).Error()}
-		}
-		values = values[:len(values)-1]
-	}
-	if len(values) == 1 {
-		data, err := json.Marshal(values[0].Interface())
-		if err != nil || len(data) > maxIPCBytes {
-			return ipcResponse{Error: "结果过大，请缩小操作范围"}
-		}
-		response.Value = data
-	}
-	return response
 }
 
 func sameToken(a, b string) bool {

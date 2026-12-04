@@ -6,8 +6,7 @@ import (
 	"path/filepath"
 )
 
-// OpenReader is exclusively for UI image delivery. It cannot migrate or write
-// application data; all mutations remain in the resident service.
+// OpenReader inspects history without migrating or writing the database.
 func OpenReader(dataDir string) (*Store, error) {
 	path := filepath.Join(dataDir, "clipbox.db")
 	uri := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(path), RawQuery: "mode=ro"}

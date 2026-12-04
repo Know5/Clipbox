@@ -21,7 +21,6 @@ type AppSettings struct {
 	RecordSourceInfo       bool     `json:"recordSourceInfo"`
 	StartAtLogin           bool     `json:"startAtLogin"`
 	AutoPaste              bool     `json:"autoPaste"`
-	UIIdleSeconds          int      `json:"uiIdleSeconds"`
 	Theme                  string   `json:"theme"`
 	MinTextLength          int      `json:"minTextLength"`
 	MaxClips               int      `json:"maxClips"`
@@ -60,7 +59,6 @@ func defaultAppSettings() AppSettings {
 		RecordSourceInfo:       true,
 		StartAtLogin:           false,
 		AutoPaste:              false, // 对齐 Maccy:默认只复制,不自动粘贴
-		UIIdleSeconds:          60,
 		Theme:                  "dark",
 		MinTextLength:          1,
 		MaxClips:               500,
@@ -73,12 +71,6 @@ func defaultAppSettings() AppSettings {
 }
 
 func normalizeAppSettings(settings AppSettings) AppSettings {
-	if settings.UIIdleSeconds < 15 {
-		settings.UIIdleSeconds = 15
-	}
-	if settings.UIIdleSeconds > 600 {
-		settings.UIIdleSeconds = 600
-	}
 	switch settings.Theme {
 	case "dark", "light", "system":
 	default:
@@ -216,7 +208,6 @@ func (a *App) loadAppSettings() AppSettings {
 	settings.RecordSourceInfo = a.getBoolSetting("record_source_info", settings.RecordSourceInfo)
 	settings.StartAtLogin = a.loadStartAtLoginIntent()
 	settings.AutoPaste = a.getBoolSetting("auto_paste", settings.AutoPaste)
-	settings.UIIdleSeconds = a.getIntSetting("ui_idle_seconds", settings.UIIdleSeconds)
 	settings.Theme = a.getStringSetting("theme")
 	settings.MinTextLength = a.getIntSetting("min_text_length", settings.MinTextLength)
 	settings.MaxClips = a.getIntSetting("max_clips", settings.MaxClips)
@@ -249,7 +240,6 @@ func (a *App) saveAppSettings(settings AppSettings) error {
 		"record_source_info":        strconv.FormatBool(settings.RecordSourceInfo),
 		"start_at_login":            strconv.FormatBool(settings.StartAtLogin),
 		"auto_paste":                strconv.FormatBool(settings.AutoPaste),
-		"ui_idle_seconds":           strconv.Itoa(settings.UIIdleSeconds),
 		"theme":                     settings.Theme,
 		"min_text_length":           strconv.Itoa(settings.MinTextLength),
 		"max_clips":                 strconv.Itoa(settings.MaxClips),
@@ -347,6 +337,9 @@ func (a *App) prepareClipEntry(entry clipboard.ClipEntry) (clipboard.ClipEntry, 
 	}
 
 	info := a.currentForegroundInfo()
+	if entry.CaptureWindow != 0 {
+		info = a.infoForWindow(entry.CaptureWindow)
+	}
 	if shouldSkipForeground(settings, info) {
 		return entry, false
 	}

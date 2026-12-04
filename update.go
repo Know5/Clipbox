@@ -15,8 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 const (
@@ -147,10 +145,10 @@ func (a *App) DownloadUpdatePackage(downloadURL, expectedSHA256 string) (UpdateD
 	}
 
 	defaultName := updateDownloadDefaultName(downloadURL)
-	savePath, err := a.saveFileDialog(runtime.SaveDialogOptions{
+	savePath, err := a.saveFileDialog(fileDialogOptions{
 		Title:           "保存 ClipBox 更新包",
 		DefaultFilename: defaultName,
-		Filters: []runtime.FileFilter{
+		Filters: []fileFilter{
 			{DisplayName: "Release Package (*.zip)", Pattern: "*.zip"},
 			{DisplayName: "Installer (*.exe)", Pattern: "*.exe"},
 			{DisplayName: "All Files (*.*)", Pattern: "*.*"},

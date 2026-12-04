@@ -79,7 +79,7 @@ func TestStartupCommandMatchesExecutable(t *testing.T) {
 // 改写成自己，副本删除后开机不再启动。指向另一个仍存在的副本时必须保持不动，
 // 只有缺失、指向已删除文件、或指向自己但缺 --hidden 时才改写。
 func TestStartupEntryNeedsRepair(t *testing.T) {
-	const self = `C:\Users\u\AppData\Local\Programs\ClipBox\ClipBox.exe`
+	const self = `C:\Users\Demo\AppData\Local\Programs\ClipBox\ClipBox.exe`
 	existing := map[string]bool{self: true, `D:\Tools\ClipBox.exe`: true}
 	missing := func(path string) bool { return !existing[path] }
 	cases := []struct {

@@ -1,0 +1,243 @@
+{
+  "schemaVersion": 1,
+  "appVersion": "0.5.3",
+  "measuredOn": "2026-12-04",
+  "buildSHA256": "2c1e86ac0f6394fef089750f1dcd6879b7a79d1606d83db6028d9a85ba00f4e3",
+  "environment": {
+    "os": "Microsoft Windows 11 家庭版 中文版",
+    "osVersion": "10.0.26300",
+    "architecture": "windows/amd64",
+    "cpu": "AMD Ryzen 9 8940HX with Radeon Graphics",
+    "logicalProcessors": 32,
+    "toolchain": "go1.27.4 windows/amd64",
+    "renderer": "MyGo native CPU renderer"
+  },
+  "scenario": {
+    "data": "505 synthetic text entries, one 3840x2160 image, one 1200x360 OCR fixture",
+    "cycles": 100,
+    "idleWorkingSetReclaim": true,
+    "timingScope": "dispatch-to-render-only",
+    "activeMemorySampleIntervalMS": 10,
+    "ocrProcessTreeSampleIntervalMS": 25,
+    "idleCPUObservationSeconds": 5,
+    "longIdleSampleCount": 6,
+    "ocrEnabled": true
+  },
+  "measurements": {
+    "samples": [
+      {
+        "name": "hidden_before_reclaim",
+        "memory": {
+          "privateCommitMiB": 58.796875,
+          "privateWorkingSetMiB": 12.37890625,
+          "workingSetMiB": 36.35546875
+        }
+      },
+      {
+        "name": "hidden_after_reclaim",
+        "memory": {
+          "privateCommitMiB": 54.3828125,
+          "privateWorkingSetMiB": 0.28515625,
+          "workingSetMiB": 0.69140625
+        }
+      },
+      {
+        "name": "list",
+        "memory": {
+          "privateCommitMiB": 63.32421875,
+          "privateWorkingSetMiB": 13.6328125,
+          "workingSetMiB": 27.1796875
+        }
+      },
+      {
+        "name": "4k_preview",
+        "memory": {
+          "privateCommitMiB": 64.90625,
+          "privateWorkingSetMiB": 15.59375,
+          "workingSetMiB": 24.05078125
+        }
+      },
+      {
+        "name": "settings_general",
+        "memory": {
+          "privateCommitMiB": 64.90625,
+          "privateWorkingSetMiB": 16.0234375,
+          "workingSetMiB": 26.0859375
+        }
+      },
+      {
+        "name": "settings_storage",
+        "memory": {
+          "privateCommitMiB": 65.0859375,
+          "privateWorkingSetMiB": 16.2109375,
+          "workingSetMiB": 26.328125
+        }
+      },
+      {
+        "name": "settings_tools",
+        "memory": {
+          "privateCommitMiB": 65.41015625,
+          "privateWorkingSetMiB": 16.58203125,
+          "workingSetMiB": 26.734375
+        }
+      },
+      {
+        "name": "after_100_image_settings_cycles",
+        "memory": {
+          "privateCommitMiB": 68.39453125,
+          "privateWorkingSetMiB": 19.8828125,
+          "workingSetMiB": 30.515625
+        }
+      },
+      {
+        "name": "hidden_after_all",
+        "memory": {
+          "privateCommitMiB": 59.875,
+          "privateWorkingSetMiB": 0.54296875,
+          "workingSetMiB": 1.00390625
+        }
+      }
+    ],
+    "warmShowMS": [
+      18.449,
+      5.898,
+      17.673,
+      25.813,
+      18.026,
+      18.677,
+      17.381,
+      18.395,
+      18.057,
+      17.619,
+      16.586,
+      17.22,
+      16.578,
+      18.61,
+      17.779,
+      17.072,
+      16.871,
+      19.025,
+      17.021,
+      16.879,
+      18.28,
+      18.388,
+      16.69,
+      18.709,
+      17.238,
+      16.605,
+      19.011,
+      17.111,
+      18.06,
+      18.493
+    ],
+    "reclaimedShowMS": [
+      27.174,
+      21.069,
+      22.95,
+      29.64,
+      10.115
+    ],
+    "searchMS": [
+      22.256,
+      10.524,
+      17.919,
+      15.698,
+      16.612,
+      18.011,
+      16.438,
+      15.992,
+      15.86,
+      17.087,
+      17.846,
+      14.618,
+      18.179,
+      15.99,
+      15.413,
+      17.617,
+      14.596,
+      19.871,
+      14.647,
+      16.515,
+      17.531,
+      15.261,
+      17.808,
+      15.919,
+      16.639,
+      18.645,
+      12.189,
+      16.86,
+      15.968,
+      16.493
+    ],
+    "scrollMS": [
+      15.703,
+      16.657,
+      17.441,
+      15.935,
+      15.324,
+      16.231,
+      16.443,
+      16.299,
+      16.619,
+      17.308,
+      16.129,
+      19.822,
+      13.34,
+      15.999,
+      16.528,
+      16.696,
+      16.149,
+      20.101,
+      13.41,
+      16.713
+    ],
+    "activePeak": {
+      "privateCommitMiB": 68.81640625,
+      "privateWorkingSetMiB": 20.2421875,
+      "workingSetMiB": 30.828125
+    },
+    "idleCPUPercentSingleCore": 0.3124656975157267,
+    "longIdleSamples": [
+      {
+        "privateCommitMiB": 59.8828125,
+        "privateWorkingSetMiB": 1.56640625,
+        "workingSetMiB": 3.28125
+      },
+      {
+        "privateCommitMiB": 59.8828125,
+        "privateWorkingSetMiB": 1.56640625,
+        "workingSetMiB": 3.28125
+      },
+      {
+        "privateCommitMiB": 59.8515625,
+        "privateWorkingSetMiB": 1.76171875,
+        "workingSetMiB": 3.65625
+      },
+      {
+        "privateCommitMiB": 59.8515625,
+        "privateWorkingSetMiB": 1.76171875,
+        "workingSetMiB": 3.65625
+      },
+      {
+        "privateCommitMiB": 59.8515625,
+        "privateWorkingSetMiB": 1.76171875,
+        "workingSetMiB": 3.65625
+      },
+      {
+        "privateCommitMiB": 59.8515625,
+        "privateWorkingSetMiB": 1.76171875,
+        "workingSetMiB": 3.65625
+      }
+    ],
+    "ocr": {
+      "durationMS": 122.55,
+      "maxProcesses": 2,
+      "processTreePeak": {
+        "privateCommitMiB": 119.15234375,
+        "privateWorkingSetMiB": 21.171875,
+        "workingSetMiB": 41.17578125
+      }
+    }
+  },
+  "shutdownVerified": true
+}

@@ -76,7 +76,7 @@ func (s *Store) queryClips(where string, args []interface{}, limit, offset int) 
 			return nil, err
 		}
 		// Never send image data (file path or base64) to the frontend in list views.
-		// The frontend requests images on demand via GetImageDataURL.
+		// Native details and clipboard actions fetch the original by ID.
 		if e.Type == "image" {
 			e.Content = ""
 		}

@@ -1,59 +1,102 @@
-# ClipBox 架构
+# 架构设计
 
-0.4.0 将常驻后台与界面分离，分发仍为一个 `ClipBox.exe`。普通启动／`--hidden` 运行后台，同一个程序通过内部 `--ui` 模式提供界面。
+ClipBox 是面向 Windows 的本地剪贴板历史应用。当前实现由一个常驻 Go 进程承担原生界面、剪贴板监听、热键、托盘和存储服务；OCR 使用按需辅助进程。
+
+## 系统组成
 
 ```mermaid
 flowchart LR
-    Clipboard[Windows 剪贴板事件] --> Core[常驻 Go 后台]
-    Hotkey[全局快捷键与托盘] --> Core
-    Core --> Store[SQLite 与图片文件]
-    UI[React / Wails 界面进程] <-->|当前用户专用命名管道| Core
-    UI --> Reader[只读图片连接]
-    Reader --> Store
-    Core --> OCR[按需 Windows OCR]
-    Core --> Translate[用户主动调用翻译服务]
-    UI --> Job[界面与 WebView2 进程组]
-    Job --> Idle[闲置后整组退出]
+    Windows[Windows 事件] --> Capture[剪贴板监听与捕获]
+    Windows --> Hotkey[热键与托盘]
+    Hotkey --> UI[MyGo 原生窗口]
+    Capture --> Service[应用服务]
+    UI --> Service
+    Service --> DB[(SQLite WAL)]
+    Service --> Images[图片文件]
+    Service --> OCR[按需 OCR 辅助进程]
+    OCR --> WinRT[Windows OCR]
+    Service --> Translation[用户配置的翻译服务]
 ```
 
-## 所有权
+界面使用 CPU 按需绘制，不依赖浏览器页面、前端资源包或持续渲染循环。窗口隐藏时保留必要状态；再次唤起复用同一窗口。
 
-- 后台独占剪贴板监听、全局热键、托盘、自启配置、数据库写入、OCR／翻译任务和凭据。后台运行不需要启动 WebView2。
-- 界面只负责展示、编辑、原生文件对话框和只读图片加载。界面进程的数据库连接开启 SQLite 只读模式，不能迁移或写入数据。
-- 命名管道 ACL 仅允许当前 Windows 用户；另有随机会话令牌。IPC 没有 TCP 端口，内部辅助方法不在调用白名单中。
-- UI API 由 `scripts/generate-uibridge.go` 从应用服务生成。前端统一通过 `src/api.ts` 导入接口，DTO 复用生成的类型。
+## 模块边界
 
-## 界面生命周期
+| 位置 | 职责 |
+| --- | --- |
+| `main.go`、`native_windows.go` | 主入口、原生窗口与进程生命周期 |
+| `native_view_windows.go`、`native_settings_windows.go` | 历史、详情、设置与文字工具视图 |
+| `app.go`、`capture.go`、`api.go` | 捕获策略、业务操作、复制与粘贴顺序 |
+| `internal/clipboard` | Windows 监听、快照、有限补读和图片文件暂存 |
+| `internal/storage` | SQLite、搜索、去重、保留策略和图片回收 |
+| `internal/hotkey`、`internal/tray`、`internal/windowutil` | 系统快捷键、托盘、焦点与窗口信息 |
+| `internal/ocr`、`cmd/clipbox-ocr` | OCR 调度、WinRT 调用与辅助进程入口 |
+| `internal/translation`、`text_tools.go` | 显式翻译请求、取消和凭据保护 |
+| `ipc_windows.go` | 当前用户范围内的单实例通信 |
 
-后台收到唤起请求后创建界面进程；React 挂载并订阅事件后报告就绪，再显示窗口。界面仍存在时直接显示。隐藏后默认保留 60 秒，可在常规设置改为 15 秒、1 分钟、3 分钟或 10 分钟。
+## 剪贴板捕获
 
-未保存草稿、未复制的识别／翻译结果、正在运行的任务和文件对话框会阻止自动回收。搜索和筛选状态保存在后台内存中，界面重新创建后恢复。已复制的结果允许回收。界面断开时取消其 OCR／翻译任务。
+```mermaid
+flowchart TD
+    Event[剪贴板更新] --> Own{是否自身复制或重复序号}
+    Own -->|是| Skip[结束本次处理]
+    Own -->|否| Read[立即尝试读取]
+    Read --> Policy{内容与隐私规则}
+    Policy -->|可记录| Persist[提交历史与清理策略]
+    Policy -->|隐私或不支持| Skip
+    Read -->|短暂占用或空读| Retry[定时消息安排补读]
+    Retry --> Current{序号是否仍匹配}
+    Current -->|匹配且预算未耗尽| Read
+    Current -->|新内容| Replace[结束旧任务并等待新更新]
+    Current -->|超时| Notice[记录诊断并提示重新复制]
+    Persist --> Publish[发布历史变更]
+```
 
-Windows Job Object 管理界面及其浏览器子进程；退出时终止并等待整个进程组，避免主界面结束后还留有 WebView2 缓存写入或后台进程。回收过程中再次唤起的请求会排队，完成后重新创建界面。复制并粘贴等待界面隐藏确认后才切换焦点。
+正常更新立即捕获，不预先延迟。只有打开失败、空格式、文本或位图暂时不可读时才补读；间隔依次为 15、30、60ms，此后保持 60ms，调度预算为 250ms。成功、替换、暂停、自身复制或退出都会取消待办定时器。空闲时没有周期轮询。
 
-开发构建保留单进程 Wails 热更新模式。生产生命周期和性能验收使用生产 EXE；开发模式的内存不是生产后台的内存基线。
+每次获得剪贴板锁后校验序号，读取结束前保存最终序号，以处理延迟渲染引发的序号变化。复制发生时的来源窗口和时间贯穿同一个补读任务；新的更新不会继承旧任务来源。系统调用或 Windows 消息调度可能晚于预算返回，250ms 是后续重试预算，不是硬实时承诺。
 
-## 模块
+隐私标记、超限内容和已确认不支持的格式不重试。文本上限为 10MiB，图片上限为 50MiB。
 
-| 模块 | 职责 |
-|---|---|
-| `resident_windows.go`、`ipc_windows.go`、`ui_job_windows.go` | 后台、IPC、界面进程管理 |
-| `ui_bridge_windows.go`、`ui_api_generated.go` | 类型化界面代理、事件与对话框 |
-| `internal/storage/store.go` | 连接、迁移和保存 |
-| `internal/storage/queries.go`、`search.go`、`tags.go` | 轻量列表、全文搜索、标签 |
-| `internal/storage/maintenance.go`、`image_gc.go` | 维护与提交后文件回收 |
-| `internal/storage/image_content.go` | 捕获与备份共用图片恢复规则 |
-| `internal/clipboard`、`internal/hotkey`、`internal/tray` | Windows 系统集成 |
-| `image_assets.go` | 原图二进制读取和有界预览 |
-| `internal/ocr`、`internal/translation`、`text_tools.go` | 本地识别、按需翻译与取消 |
-| `frontend/src/ClipItem.tsx`、`ClipDetailPanel.tsx` | 行与详情展示 |
-| `useSettingsController.ts`、`Settings*.tsx` | 设置状态与分区界面 |
-| `useUIActivity.ts`、`useDialogFocus.ts` | 草稿保护与键盘焦点 |
+## 并发与生命周期
 
-## 数据与性能约束
+- MyGo 主线程持有 UI 状态。数据库和图片任务在后台执行，结果异步投递到 UI。
+- 剪贴板、全局热键和托盘各有消息循环。剪贴板会话状态只在监听线程访问；线程退出时回收其消息队列。
+- 存储提交后再通知视图，避免 UI 看到尚未提交的记录。历史变更使用互斥边界保持顺序。
+- 复制与粘贴操作串行化，先完成写剪贴板，再隐藏窗口并请求恢复焦点与粘贴。
+- 隐藏窗口时取消过期查询和图片请求，释放不可见位图与空闲缓存；后台捕获继续工作。
+- 退出先取消任务并等待工作线程、布局保存、托盘和监听结束，再关闭数据库。
 
-列表不读取完整正文，详情、复制和翻译按 ID 获取。列表排序有匹配索引，标签按需聚合并使用 O(n log n) 排序。图片哈希使用流；图片详情按行采样到最长边 1280 像素，原图仍用于复制、导出和 OCR。
+## 存储与图片
 
-记录删除与文件回收登记在同一事务中。捕获和导入使用统一的缺失图片修复规则。维护只删除明确不存在的绝对文件路径，保留旧版 base64 内容与权限／I/O 错误的数据。设置通过字段补丁合并并序列化写入；热键注册与数据库保存失败时恢复此前组合。
+SQLite 使用 WAL、事务与索引。正文哈希用于内容去重；重复复制更新已有记录的时间并保留元数据。保留数量、天数与图片预算通过统一清理策略执行，待删除图片通过持久化队列回收。
 
-变更必须通过前端测试、ESLint、Prettier、TypeScript、Go 测试、`go vet`、依赖审计和生产构建。`process_lifecycle_windows_test.go` 可对生产 EXE 做独立数据目录的生命周期验收，不修改真实启动项、不注入剪贴板内容。
+图片捕获从系统缓冲区暂存到文件，队列仅保存路径；关闭剪贴板后再计算哈希和缩略图。未提交的暂存文件在丢弃或退出时回收。队列按条目数与内容字节数设限，避免大量截图积压在 Go 堆中。
+
+备份导入校验文件名、路径和容量，使用事务合并数据。API Key 不进入备份或诊断导出。历史数据库与图片本身未整体加密，数据保护边界见[隐私说明](docs/PRIVACY.md)。
+
+## 视图与资源预算
+
+| 项目 | 当前边界 |
+| --- | --- |
+| 历史分页 | 每页 50 条，加一条判断后续页 |
+| 缩略图 | 最多并发 2 项，缓存 24 项 |
+| 详情图片 | 最长边 640 像素，最多并发解码 1 项 |
+| 文本预览 | 查询最多 20,001 字符，显示最多 16,384 字符 |
+| JSON 预览 | 缩进与着色的输入、层级和片段数均有限制 |
+| 待处理捕获 | 最多 16 个任务，内容字节预算 64MiB |
+| 布局保存 | 单个后台任务，容量 1 队列，300ms 合并写入 |
+
+复制和导出按 ID 获取完整原文，预览截断或缩放不会改变原始数据。单栏和双栏分别记住 DIP 尺寸与最后模式。返回第一页直接取消旧查询，不遍历或缓存已翻阅的页面。
+
+## OCR、翻译与通信
+
+OCR 辅助进程直接调用 WinRT，任务完成退出。常见 DIB 逐行生成灰度输入并限制尺寸；特殊格式可能进入系统解码回退路径，资源使用与常见路径不同。
+
+翻译只在用户提交后向配置的服务发出请求，支持取消和超时。API Key 使用当前 Windows 账户的 DPAPI 加密保存，界面只能获知是否已配置。
+
+单实例命名管道使用当前用户 ACL，不监听 TCP。正式实例只接受存活检查与唤起请求；测试控制需要显式隔离模式及随机令牌。应用不提供任意业务反射接口。
+
+## 验证
+
+`check-headless.ps1` 覆盖真实 SQLite、应用服务与无窗口视图，使用副作用替身验证复制顺序。Windows 监听测试使用真实消息循环和定时器、模拟读取失败，不写用户剪贴板。进程验收在独立合成数据目录运行，报告与边界见[本机测试](docs/PERFORMANCE.md)。

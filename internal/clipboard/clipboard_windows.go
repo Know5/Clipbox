@@ -10,9 +10,7 @@ import (
 	"image/png"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -26,6 +24,7 @@ var (
 	procAddClipboardFormatListener    = user32.NewProc("AddClipboardFormatListener")
 	procRemoveClipboardFormatListener = user32.NewProc("RemoveClipboardFormatListener")
 	procCreateWindowEx                = user32.NewProc("CreateWindowExW")
+	procDestroyWindow                 = user32.NewProc("DestroyWindow")
 	procDefWindowProc                 = user32.NewProc("DefWindowProcW")
 	procRegisterClassEx               = user32.NewProc("RegisterClassExW")
 	procGetMessage                    = user32.NewProc("GetMessageW")
@@ -47,32 +46,40 @@ var (
 	procGetWindowThreadProcessId      = user32.NewProc("GetWindowThreadProcessId")
 	procRegisterClipboardFormat       = user32.NewProc("RegisterClipboardFormatW")
 	procGetClipboardSequenceNumber    = user32.NewProc("GetClipboardSequenceNumber")
+	procGetForegroundWindow           = user32.NewProc("GetForegroundWindow")
+	procGetClipboardOwner             = user32.NewProc("GetClipboardOwner")
+	procGetOpenClipboardWindow        = user32.NewProc("GetOpenClipboardWindow")
+	procCountClipboardFormats         = user32.NewProc("CountClipboardFormats")
+	procSetTimer                      = user32.NewProc("SetTimer")
+	procKillTimer                     = user32.NewProc("KillTimer")
 )
 
 const (
 	CF_UNICODETEXT     = 13
 	CF_DIB             = 8
 	WM_CLIPBOARDUPDATE = 0x031D
+	WM_TIMER           = 0x0113
 	WM_QUIT_MSG        = 0x0012
 	GMEM_MOVEABLE      = 0x0002
 	ERROR_CLASS_EXISTS = 1410
 )
 
 type ClipEntry struct {
-	ID          int64  `json:"id"`
-	Type        string `json:"type"`
-	Content     string `json:"content"`
-	Preview     string `json:"preview"`
-	Thumbnail   string `json:"thumbnail,omitempty"`
-	Timestamp   int64  `json:"timestamp"`
-	Pinned      bool   `json:"pinned"`
-	SourceApp   string `json:"sourceApp,omitempty"`
-	SourceTitle string `json:"sourceTitle,omitempty"`
-	SourcePath  string `json:"sourcePath,omitempty"`
-	Note        string `json:"note,omitempty"`
-	Tags        string `json:"tags,omitempty"`
-	RawImage    []byte `json:"-"`
-	ContentHash string `json:"-"`
+	ID            int64   `json:"id"`
+	Type          string  `json:"type"`
+	Content       string  `json:"content"`
+	Preview       string  `json:"preview"`
+	Thumbnail     string  `json:"thumbnail,omitempty"`
+	Timestamp     int64   `json:"timestamp"`
+	Pinned        bool    `json:"pinned"`
+	SourceApp     string  `json:"sourceApp,omitempty"`
+	SourceTitle   string  `json:"sourceTitle,omitempty"`
+	SourcePath    string  `json:"sourcePath,omitempty"`
+	Note          string  `json:"note,omitempty"`
+	Tags          string  `json:"tags,omitempty"`
+	ContentHash   string  `json:"-"`
+	CaptureWindow uintptr `json:"-"`
+	pendingImage  bool
 }
 
 type OnClipChangeFunc func(entry ClipEntry)
@@ -218,20 +225,26 @@ func readClipboardDword(format uintptr) (uint32, bool) {
 }
 
 type clipboardJob struct {
-	entry  *ClipEntry
-	reason SkipReason
+	entry      *ClipEntry
+	reason     SkipReason
+	diagnostic *CaptureDiagnostic
 }
 
 type Watcher struct {
-	hwnd       uintptr
-	callback   OnClipChangeFunc
-	onSkip     OnClipSkipFunc
-	filter     func(string) bool
-	jobs       chan clipboardJob
-	workerDone chan struct{}
-	stopCh     chan struct{}
-	stopOnce   sync.Once
-	startOnce  sync.Once
+	hwnd         atomic.Uintptr
+	callback     OnClipChangeFunc
+	onSkip       OnClipSkipFunc
+	onDiagnostic func(CaptureDiagnostic)
+	filter       func(string) bool
+	readSnapshot func(uint32) captureReadResult
+	capture      captureSession
+	jobs         chan clipboardJob
+	queuedBytes  atomic.Int64
+	workerDone   chan struct{}
+	loopDone     chan struct{}
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	startOnce    sync.Once
 }
 
 func NewWatcher(callback OnClipChangeFunc) *Watcher {
@@ -247,6 +260,10 @@ func (w *Watcher) SetSkipCallback(callback OnClipSkipFunc) {
 		return
 	}
 	w.onSkip = callback
+}
+
+func (w *Watcher) SetDiagnosticCallback(callback func(CaptureDiagnostic)) {
+	w.onDiagnostic = callback
 }
 
 // SetCaptureFilter runs before opening the system clipboard. Pausing capture
@@ -317,13 +334,21 @@ func clipboardWndProc(hwnd uintptr, umsg uint32, wParam, lParam uintptr) uintptr
 		defer recoverPanic("clipboardWndProc")
 		seq := clipboardSequenceNumber()
 		if (seq != 0 && seq == atomic.LoadUint32(&selfWriteSeq)) || atomic.CompareAndSwapInt32(&selfWrite, 1, 0) {
+			if w := globalWatcher; w != nil {
+				w.capture.ignore(seq)
+			}
 			return 0
 		}
 		if w := globalWatcher; w != nil {
-			entry, reason := readClipboardJob(w.filter)
-			if entry != nil || reason != "" {
-				w.enqueueJob(clipboardJob{entry: entry, reason: reason})
-			}
+			origin, _, _ := procGetForegroundWindow.Call()
+			w.capture.changed(seq, origin)
+		}
+		return 0
+	}
+	if umsg == WM_TIMER && wParam == clipboardRetryTimerID {
+		defer recoverPanic("clipboard:retry")
+		if w := globalWatcher; w != nil {
+			w.capture.retry()
 		}
 		return 0
 	}
@@ -337,6 +362,7 @@ func (w *Watcher) Start() error {
 		globalWatcher = w
 		w.jobs = make(chan clipboardJob, 16)
 		w.workerDone = make(chan struct{})
+		w.loopDone = make(chan struct{})
 		go w.runJobs()
 		initCh := make(chan error, 1)
 		go w.messageLoop(initCh)
@@ -353,37 +379,80 @@ func (w *Watcher) Start() error {
 func (w *Watcher) Stop() {
 	w.stopOnce.Do(func() {
 		close(w.stopCh)
-		if w.hwnd != 0 {
-			threadID, _, _ := procGetWindowThreadProcessId.Call(w.hwnd, 0)
+		if hwnd := w.hwnd.Load(); hwnd != 0 {
+			threadID, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
 			procPostThreadMessageW.Call(threadID, WM_QUIT_MSG, 0, 0)
-			procRemoveClipboardFormatListener.Call(w.hwnd)
 		}
 	})
+	// Database shutdown must not race the worker finishing a captured image.
+	if w.workerDone != nil {
+		<-w.workerDone
+	}
+	if w.loopDone != nil {
+		<-w.loopDone
+	}
 }
 
 func (w *Watcher) enqueueJob(job clipboardJob) {
 	if w.jobs == nil {
 		return
 	}
+	// Count bytes as well as jobs: 16 pending 50 MiB screenshots must never
+	// turn a clipboard burst into an 800 MiB resident queue.
+	const queueBudget = 64 * 1024 * 1024
+	bytes := clipboardJobBytes(job)
+	for w.queuedBytes.Load()+bytes > queueBudget {
+		select {
+		case old := <-w.jobs:
+			w.queuedBytes.Add(-clipboardJobBytes(old))
+			discardPendingImage(old)
+		default:
+			discardPendingImage(job)
+			return
+		}
+	}
+	w.queuedBytes.Add(bytes)
 	select {
 	case w.jobs <- job:
 	default:
 		select {
-		case <-w.jobs:
+		case old := <-w.jobs:
+			w.queuedBytes.Add(-clipboardJobBytes(old))
+			discardPendingImage(old)
 		default:
 		}
 		select {
 		case w.jobs <- job:
 		default:
+			w.queuedBytes.Add(-bytes)
+			discardPendingImage(job)
 		}
 	}
+}
+
+func discardPendingImage(job clipboardJob) {
+	if job.entry != nil && job.entry.pendingImage && job.entry.Content != "" {
+		_ = os.Remove(job.entry.Content)
+	}
+}
+
+func clipboardJobBytes(job clipboardJob) int64 {
+	if job.entry == nil {
+		return 0
+	}
+	return int64(len(job.entry.Content) + len(job.entry.Thumbnail))
 }
 
 func (w *Watcher) runJobs() {
 	defer close(w.workerDone)
 	for job := range w.jobs {
+		w.queuedBytes.Add(-clipboardJobBytes(job))
 		select {
 		case <-w.stopCh:
+			discardPendingImage(job)
+			for pending := range w.jobs {
+				discardPendingImage(pending)
+			}
 			return
 		default:
 		}
@@ -393,7 +462,18 @@ func (w *Watcher) runJobs() {
 
 func (w *Watcher) processJob(job clipboardJob) {
 	defer recoverPanic("clipboard:worker")
+	if job.diagnostic != nil && w.onDiagnostic != nil {
+		w.onDiagnostic(*job.diagnostic)
+	}
 	if job.entry != nil && w.callback != nil {
+		if job.entry.pendingImage {
+			if err := finishSpooledImage(job.entry); err != nil {
+				discardPendingImage(job)
+				w.reportSkip(SkipReasonReadFailed)
+				return
+			}
+			job.entry.pendingImage = false
+		}
 		w.callback(*job.entry)
 	} else if job.reason != "" {
 		w.reportSkip(job.reason)
@@ -401,10 +481,13 @@ func (w *Watcher) processJob(job clipboardJob) {
 }
 
 func (w *Watcher) messageLoop(initCh chan<- error) {
+	defer close(w.loopDone)
 	defer close(w.jobs)
 	defer recoverPanic("clipboard:messageLoop")
+	// Retire this thread with its Windows message queue when the goroutine
+	// exits. Unlocking it can leave WM_QUIT for a later watcher on the same
+	// recycled Go thread if Stop raced the stopCh check below.
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 
 	className, _ := syscall.UTF16PtrFromString("ClipboxWatcher")
 
@@ -428,7 +511,23 @@ func (w *Watcher) messageLoop(initCh chan<- error) {
 		initCh <- fmt.Errorf("create clipboard watcher window: %w", syscall.GetLastError())
 		return
 	}
-	w.hwnd = hwnd
+	w.hwnd.Store(hwnd)
+	defer func() { procRemoveClipboardFormatListener.Call(hwnd); procDestroyWindow.Call(hwnd); w.hwnd.Store(0) }()
+	read := w.readSnapshot
+	if read == nil {
+		read = func(sequence uint32) captureReadResult { return readClipboardJob(w.filter, sequence) }
+	}
+	w.capture = captureSession{
+		read: read,
+		now:  time.Now,
+		schedule: func(delay time.Duration) bool {
+			ret, _, _ := procSetTimer.Call(hwnd, clipboardRetryTimerID, uintptr(max(1, delay.Milliseconds())), 0)
+			return ret != 0
+		},
+		cancel: func() { procKillTimer.Call(hwnd, clipboardRetryTimerID) },
+		submit: w.enqueueJob,
+	}
+	defer w.capture.stop()
 
 	ret, _, err = procAddClipboardFormatListener.Call(hwnd)
 	if ret == 0 {
@@ -453,80 +552,75 @@ func (w *Watcher) messageLoop(initCh chan<- error) {
 	}
 }
 
-func readClipboardJob(filter func(string) bool) (*ClipEntry, SkipReason) {
+func readClipboardJob(filter func(string) bool, sequence uint32) captureReadResult {
 	allowText, allowImage := true, true
 	if filter != nil {
 		allowText, allowImage = filter("text"), filter("image")
 	}
 	if !allowText && !allowImage {
-		return nil, ""
+		return captureReadResult{sequence: sequence}
 	}
-	entry, dib, reason := readClipboardSnapshot(allowText, allowImage)
-	if dib != nil {
-		return &ClipEntry{
-			Type:      "image",
-			Preview:   "[图片]",
-			Timestamp: time.Now().UnixMilli(),
-			RawImage:  dib,
-		}, ""
-	}
-	return entry, reason
+	return readClipboardSnapshot(allowText, allowImage, sequence)
 }
 
-// StoreImageSnapshot persists raw DIB bytes to disk and creates a compact PNG
-// thumbnail data URL.
-func StoreImageSnapshot(dibData []byte) (*ClipEntry, SkipReason) {
-	return storeImageSnapshot(dibData)
-}
-
-func readClipboardSnapshot(allowText, allowImage bool) (*ClipEntry, []byte, SkipReason) {
-	ret, _, _ := procOpenClipboard.Call(0)
+func readClipboardSnapshot(allowText, allowImage bool, sequence uint32) (result captureReadResult) {
+	ret, _, err := procOpenClipboard.Call(0)
 	if ret == 0 {
-		return nil, nil, SkipReasonBusyClipboard
+		result = captureReadFailure(SkipReasonBusyClipboard, "open", err, true)
+		result.sequence = sequence
+		return result
 	}
 	defer procCloseClipboard.Call()
+	current := clipboardSequenceNumber()
+	if sequence != 0 && current != 0 && sequence != current {
+		return captureReadResult{superseded: true}
+	}
+	// Read the final sequence before releasing the lock. GetClipboardData can
+	// cause a source app to render a promised format and advance the sequence.
+	defer func() { result.sequence = clipboardSequenceNumber() }()
 
 	// 尊重来源应用的隐私标记（密码管理器等），跳过记录。
 	if clipboardMarkedPrivate() {
-		return nil, nil, SkipReasonPrivateContent
+		return captureReadResult{reason: SkipReasonPrivateContent}
 	}
 
 	if ret, _, _ := procIsClipboardFormatAvailable.Call(CF_DIB); ret != 0 {
 		if !allowImage {
-			return nil, nil, ""
+			return captureReadResult{}
 		}
-		dib, reason := readImageSnapshot()
-		return nil, dib, reason
+		return spoolClipboardImage()
 	}
 
 	if ret, _, _ := procIsClipboardFormatAvailable.Call(CF_UNICODETEXT); ret != 0 {
 		if !allowText {
-			return nil, nil, ""
+			return captureReadResult{}
 		}
-		entry, reason := readTextFromClipboard()
-		return entry, nil, reason
+		return readTextFromClipboard()
 	}
 
-	return nil, nil, SkipReasonUnsupportedType
+	if count, _, err := procCountClipboardFormats.Call(); count == 0 {
+		return captureReadFailure(SkipReasonReadFailed, "formats", err, true)
+	}
+	return captureReadResult{reason: SkipReasonUnsupportedType}
 }
-func readTextFromClipboard() (*ClipEntry, SkipReason) {
-	h, _, _ := procGetClipboardData.Call(CF_UNICODETEXT)
+func readTextFromClipboard() captureReadResult {
+	h, _, err := procGetClipboardData.Call(CF_UNICODETEXT)
 	if h == 0 {
-		return nil, SkipReasonReadFailed
+		return captureReadFailure(SkipReasonReadFailed, "text data", err, true)
 	}
 
 	// Get the actual size of the global memory block.
-	sz, _, _ := procGlobalSize.Call(h)
+	sz, _, err := procGlobalSize.Call(h)
 	if sz == 0 {
-		return nil, SkipReasonReadFailed
+		return captureReadFailure(SkipReasonReadFailed, "text size", err, true)
 	}
 	if sz > 10*1024*1024 { // sanity: refuse >10 MB of text
-		return nil, SkipReasonOversizedText
+		return captureReadResult{reason: SkipReasonOversizedText}
 	}
 
-	ptr, _, _ := procGlobalLock.Call(h)
+	ptr, _, err := procGlobalLock.Call(h)
 	if ptr == 0 {
-		return nil, SkipReasonReadFailed
+		return captureReadFailure(SkipReasonReadFailed, "text lock", err, true)
 	}
 	defer procGlobalUnlock.Call(h)
 
@@ -534,84 +628,22 @@ func readTextFromClipboard() (*ClipEntry, SkipReason) {
 	// creating a huge array type in the compiled binary.
 	count := int(sz / 2)
 	if count < 1 {
-		return nil, SkipReasonReadFailed
+		return captureReadFailure(SkipReasonReadFailed, "text size", nil, true)
 	}
 	utf16Slice := uint16SliceFromPointer(ptr, count)
 	text := syscall.UTF16ToString(utf16Slice)
 	if text == "" {
-		return nil, SkipReasonReadFailed
+		return captureReadFailure(SkipReasonReadFailed, "text empty", nil, true)
 	}
 
 	preview := truncateRunes(text, 200)
 
-	return &ClipEntry{
+	return captureReadResult{entry: &ClipEntry{
 		Type:      "text",
 		Content:   text,
 		Preview:   preview,
 		Timestamp: time.Now().UnixMilli(),
-	}, ""
-}
-
-func readImageSnapshot() ([]byte, SkipReason) {
-	h, _, _ := procGetClipboardData.Call(CF_DIB)
-	if h == 0 {
-		return nil, SkipReasonReadFailed
-	}
-
-	size, _, _ := procGlobalSize.Call(h)
-	if size == 0 {
-		return nil, SkipReasonReadFailed
-	}
-	if size > 50*1024*1024 { // sanity: refuse >50 MB images
-		return nil, SkipReasonOversizedImage
-	}
-
-	ptr, _, _ := procGlobalLock.Call(h)
-	if ptr == 0 {
-		return nil, SkipReasonReadFailed
-	}
-	defer procGlobalUnlock.Call(h)
-
-	// Use unsafe.Slice — the old (*[1<<30]byte)(...) cast created a 1 GB
-	// array type that caused massive memory pressure / GC stalls.
-	dibData := make([]byte, size)
-	copy(dibData, byteSliceFromPointer(ptr, int(size)))
-	return dibData, ""
-}
-
-func storeImageSnapshot(dibData []byte) (*ClipEntry, SkipReason) {
-	// Save DIB to a file on disk — never store in SQLite as base64.
-	// Screenshots can be 8+ MB raw; base64 inflates that another 33 %.
-	filePath := ""
-	if imageDir != "" {
-		os.MkdirAll(imageDir, 0755)
-		fname := filepath.Join(imageDir, uniqueFileName())
-		if err := os.WriteFile(fname, dibData, 0644); err == nil {
-			filePath = fname
-		}
-	}
-	if filePath == "" {
-		return nil, SkipReasonReadFailed
-	}
-
-	thumbnail, _ := DibToThumbnailDataURL(dibData, 160)
-	preview := "[图片]"
-
-	return &ClipEntry{
-		Type:      "image",
-		Content:   filePath, // file path on disk, NOT base64
-		Preview:   preview,
-		Thumbnail: thumbnail,
-		Timestamp: time.Now().UnixMilli(),
-	}, ""
-}
-
-var fileNameCounter int64
-
-func uniqueFileName() string {
-	n := atomic.AddInt64(&fileNameCounter, 1)
-	return strconv.FormatInt(time.Now().UnixMilli(), 36) +
-		"_" + strconv.FormatInt(n, 36) + ".dib"
+	}}
 }
 
 func truncateRunes(text string, max int) string {
@@ -626,20 +658,6 @@ func truncateRunes(text string, max int) string {
 		count++
 	}
 	return text
-}
-
-// GetImageDataURL reads the DIB file for a clip and returns a
-// `data:image/bmp;base64,...` string for frontend display.
-func GetImageDataURL(filePath string) (string, error) {
-	dibData, err := os.ReadFile(filePath)
-	if err != nil {
-		return "", err
-	}
-	bmpData := dibToBmp(dibData)
-	if bmpData == nil {
-		return "", nil
-	}
-	return "data:image/bmp;base64," + base64.StdEncoding.EncodeToString(bmpData), nil
 }
 
 // DibToThumbnailDataURL converts common 24/32-bit uncompressed DIB data into
@@ -765,13 +783,6 @@ func parseDibHeader(dib []byte, size int64) (dibInfo, error) {
 	}, nil
 }
 
-// CanPreviewDIB reports whether the DIB header describes a previewable format
-// without decoding pixel rows, allowing HEAD requests to avoid image decoding.
-func CanPreviewDIB(source io.ReaderAt, size int64) bool {
-	_, err := readPreviewableDIBHeader(source, size, 1280)
-	return err == nil
-}
-
 func readPreviewableDIBHeader(source io.ReaderAt, size int64, maxSide int) (dibInfo, error) {
 	var header [124]byte
 	n, _ := source.ReadAt(header[:], 0)
@@ -818,6 +829,34 @@ func DIBPreview(source io.ReaderAt, size int64, maxSide int) (*image.RGBA, error
 		}
 	}
 	return preview, nil
+}
+
+// DIBGrayPreview reads only the source rows needed by Windows OCR, without
+// allocating the full DIB or a second RGBA image. Grayscale needs one byte
+// per pixel instead of four; OCR does not use the color channels.
+func DIBGrayPreview(source io.ReaderAt, size int64, maxSide int) (*image.Gray, bool, error) {
+	info, err := readPreviewableDIBHeader(source, size, maxSide)
+	if err != nil {
+		return nil, false, err
+	}
+	w, h := scaledDimensions(info.width, info.height, maxSide)
+	gray := image.NewGray(image.Rect(0, 0, w, h))
+	row := make([]byte, info.rowStride)
+	bpp := int(info.bitCount / 8)
+	for y := 0; y < h; y++ {
+		sy := y * info.height / h
+		if !info.topDown {
+			sy = info.height - 1 - sy
+		}
+		if _, err := source.ReadAt(row, int64(info.pixelOffset+sy*info.rowStride)); err != nil {
+			return nil, false, err
+		}
+		for x := 0; x < w; x++ {
+			sx := x * info.width / w * bpp
+			gray.Pix[y*gray.Stride+x] = byte((uint32(row[sx+2])*77 + uint32(row[sx+1])*150 + uint32(row[sx])*29 + 128) >> 8)
+		}
+	}
+	return gray, w != info.width || h != info.height, nil
 }
 
 func readU16(data []byte, offset int) uint16 {
@@ -1048,40 +1087,3 @@ func WriteTextToClipboard(text string) error {
 	recordSelfWriteSeq()
 	return nil
 }
-
-// ReadText 读取剪贴板里的 Unicode 文本，不写历史。
-// 供搜索框右键"粘贴"使用；剪贴板被占用且无法打开时返回错误。
-func ReadText() (string, error) {
-	ret, _, _ := procOpenClipboard.Call(0)
-	if ret == 0 {
-		return "", errorString("剪贴板正被其它程序占用")
-	}
-	defer procCloseClipboard.Call()
-
-	if avail, _, _ := procIsClipboardFormatAvailable.Call(CF_UNICODETEXT); avail == 0 {
-		return "", nil
-	}
-	h, _, _ := procGetClipboardData.Call(CF_UNICODETEXT)
-	if h == 0 {
-		return "", errorString("剪贴板中没有文本")
-	}
-	sz, _, _ := procGlobalSize.Call(h)
-	if sz == 0 || sz > 10*1024*1024 {
-		return "", errorString("剪贴板文本大小异常")
-	}
-	ptr, _, _ := procGlobalLock.Call(h)
-	if ptr == 0 {
-		return "", errorString("无法锁定剪贴板内存")
-	}
-	defer procGlobalUnlock.Call(h)
-
-	count := int(sz / 2)
-	if count < 1 {
-		return "", nil
-	}
-	return syscall.UTF16ToString(uint16SliceFromPointer(ptr, count)), nil
-}
-
-type errorString string
-
-func (e errorString) Error() string { return string(e) }

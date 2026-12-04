@@ -1,6 +1,41 @@
-build/bin
-node_modules
-frontend/dist
-dist/
+# Generated builds and local acceptance data.
+/build/*
+!/build/appicon.png
+!/build/windows/
+/build/windows/*
+!/build/windows/icon.ico
+!/build/windows/native-resources.json
+/dist/
+/performance/raw/
 *.syso
+*.exe
+*.dll
+*.pdb
+*.test
+*.zip
+coverage.out
+
+# Clipboard history, logs, backups and local secrets.
+/.clipbox/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.log
+*.bak
+*.tmp
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local editor and agent state.
 .claude/
+.codex/
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
